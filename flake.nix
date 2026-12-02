@@ -24,7 +24,11 @@
           src = pkgs.lib.cleanSource ./.;
           filter = path: type: baseNameOf path != "target";
         };
-        cargoHash = "sha256-xFnHMcv1Hxz7MHoGAuozlho1kWoSXR9zZF2rEhaPymM=";
+        # Vendoring is fetched by fetchCargoVendor (buildRustPackage's default
+        # with cargoHash); it handles Rune's git workspace crates plus the same
+        # crate version from crates.io. Update the hash after a Rune bump; the
+        # mismatch error prints the expected one.
+        cargoHash = "sha256-5RE0s1bVgMoXR4tmObGzP3Yeaueb0DYM0766QaZA0s8=";
         nativeBuildInputs = with pkgs; [ pkg-config makeWrapper desktop-file-utils ];
         buildInputs = libs;
         doCheck = true;

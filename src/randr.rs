@@ -334,11 +334,80 @@ pub fn format_scale(scale: f64) -> String {
     text
 }
 
-/// The full `wlr-randr` argv for changing `output` by `change`.
-pub fn command(output: &str, change: &Change) -> Vec<String> {
-    let mut args = vec![BINARY.into(), "--output".into(), output.into()];
-    args.extend(change.args());
+/// The full `wlr-randr` argv applying several outputs' changes in one run.
+///
+/// `--output NAME` only moves the parser's cursor, and the resulting configuration is sent as a
+/// single `zwlr_output_configuration_v1_apply`, so every output here lands together as one
+/// compositor configuration instead of one reconfiguration per property.
+pub fn command_batch(batch: &[(String, Vec<Change>)]) -> Vec<String> {
+    let mut args = vec![BINARY.into()];
+    for (output, changes) in batch {
+        args.push("--output".into());
+        args.push(output.clone());
+        for change in changes {
+            args.extend(change.args());
+        }
+    }
     args
+}
+
+/// The changes that turn `current` back into `target`, one entry per output that differs, in
+/// `target`'s order. Outputs `current` does not know are left alone: they were not part of the
+/// change being undone.
+///
+/// Only the properties `wlr-randr` prints are compared. An output that runs a custom mode comes
+/// back on its preferred mode, because the text output never prints custom dimensions.
+pub fn restore(current: &[Output], target: &[Output]) -> Vec<(String, Vec<Change>)> {
+    let mut batch = Vec::new();
+    for want in target {
+        let Some(have) = current.iter().find(|o| o.name == want.name) else {
+            continue;
+        };
+        if have.enabled != want.enabled {
+            // Turning a display on lets the compositor pick its preferred mode and position;
+            // the read-back after the revert reports what it picked.
+            batch.push((
+                want.name.clone(),
+                vec![if want.enabled {
+                    Change::On
+                } else {
+                    Change::Off
+                }],
+            ));
+            continue;
+        }
+        if !want.enabled {
+            continue;
+        }
+        let mut changes = Vec::new();
+        match (have.current_mode(), want.current_mode()) {
+            (a, b) if a == b => {}
+            // The snapshot ran a custom mode whose dimensions the text output never printed.
+            (Some(_), None) => changes.push(Change::Preferred),
+            (_, Some(mode)) => changes.push(Change::Mode(mode)),
+            (None, None) => {}
+        }
+        if have.transform != want.transform {
+            changes.push(Change::Transform(want.transform));
+        }
+        if have.scale != want.scale {
+            changes.push(Change::Scale(want.scale));
+        }
+        if have.position != want.position
+            && let Some((x, y)) = want.position
+        {
+            changes.push(Change::Position { x, y });
+        }
+        if let (Some(have), Some(want)) = (have.adaptive_sync, want.adaptive_sync)
+            && have != want
+        {
+            changes.push(Change::AdaptiveSync(want));
+        }
+        if !changes.is_empty() {
+            batch.push((want.name.clone(), changes));
+        }
+    }
+    batch
 }
 
 /// Runs `wlr-randr` with `args` and returns its stdout, bounded by `TIMEOUT`.
@@ -717,8 +786,9 @@ HDMI-A-1 \"Living room TV\"
         assert_eq!(current.arg(), "1920x1080@143.962997Hz");
         // The line wlr-randr would print for that argument parses back to it.
         let reparsed = parse_mode_line(&format!(
-            "{} px, {:.6} Hz (current)",
-            format!("{}x{}", current.width, current.height),
+            "{}x{} px, {:.6} Hz (current)",
+            current.width,
+            current.height,
             current.refresh.unwrap()
         ))
         .unwrap();
@@ -811,9 +881,98 @@ HDMI-A-1 \"Living room TV\"
             ),
         ];
         for (change, tail) in cases {
-            assert_eq!(command("DP-1", &change)[1..3], ["--output", "DP-1"]);
-            assert_eq!(&command("DP-1", &change)[3..], tail);
+            let argv = command_batch(&[("DP-1".to_string(), vec![change.clone()])]);
+            assert_eq!(argv[1..3], ["--output", "DP-1"]);
+            assert_eq!(&argv[3..], tail);
         }
+    }
+
+    #[test]
+    fn a_batch_runs_every_output_in_one_command() {
+        let batch = vec![
+            (
+                "eDP-1".to_string(),
+                vec![Change::Scale(2.0), Change::Position { x: 0, y: 0 }],
+            ),
+            ("HDMI-A-1".to_string(), vec![Change::Off]),
+        ];
+        let argv = command_batch(&batch);
+        assert_eq!(argv[0], "wlr-randr");
+        assert_eq!(
+            &argv[1..],
+            [
+                "--output", "eDP-1", "--scale", "2", "--pos", "0,0", "--output", "HDMI-A-1",
+                "--off"
+            ]
+        );
+        assert!(
+            command_batch(&[])[1..].is_empty(),
+            "nothing staged runs nothing"
+        );
+    }
+
+    #[test]
+    fn restore_rebuilds_the_snapshot_one_command_per_differing_output() {
+        let before = parse(SAMPLE).unwrap();
+        // The configuration now: the TV came on, the laptop moved and rotated, the docked
+        // display's mode changed, and an output the snapshot never knew about appeared.
+        let mut now = before.clone();
+        now[2].enabled = true;
+        now[2].position = Some((0, 1440));
+        now[0].position = Some((3840, 0));
+        now[0].transform = Transform::R90;
+        now[1].modes[0].current = false;
+        now[1].modes[1].current = true;
+        now.push(parse("DP-2 \"Extra\"\n  Enabled: yes\n  Modes:\n    1920x1080 px (current)\n  Position: 5000,0\n  Transform: normal\n  Scale: 1.000000\n").unwrap().swap_remove(0));
+
+        let batch = restore(&now, &before);
+        let names: Vec<_> = batch.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["eDP-1", "DP-1", "HDMI-A-1"],
+            "in snapshot order; the extra output is left alone"
+        );
+
+        assert_eq!(
+            batch[0].1,
+            vec![
+                Change::Transform(Transform::Normal),
+                Change::Position { x: 0, y: 0 }
+            ]
+        );
+        // The docked display's mode went back to the one the snapshot had current.
+        assert_eq!(batch[1].1, vec![Change::Mode(before[1].modes[0])]);
+        assert_eq!(batch[2].1, vec![Change::Off]);
+    }
+
+    #[test]
+    fn restore_is_a_no_op_for_a_configuration_that_never_changed() {
+        let outputs = parse(SAMPLE).unwrap();
+        assert!(restore(&outputs, &outputs).is_empty());
+    }
+
+    #[test]
+    fn restore_falls_back_to_the_preferred_mode_for_an_unprintable_custom_mode() {
+        let before = parse(SAMPLE).unwrap();
+        // The configuration now runs a custom mode: no listed mode is current, so the snapshot's
+        // own current mode is what has to come back.
+        let mut now = before.clone();
+        for mode in &mut now[1].modes {
+            mode.current = false;
+        }
+        let batch = restore(&now, &before);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].1, vec![Change::Mode(before[1].modes[0])]);
+
+        // The snapshot itself ran a custom mode: nothing is printed to compare, so the
+        // compositor's preferred mode is the closest thing the text output can express.
+        let mut snapshot = before.clone();
+        for mode in &mut snapshot[1].modes {
+            mode.current = false;
+        }
+        let batch = restore(&before, &snapshot);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].1, vec![Change::Preferred]);
     }
 
     #[test]

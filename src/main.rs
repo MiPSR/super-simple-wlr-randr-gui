@@ -1,12 +1,15 @@
 //! Super Simple RandR, a wlr-randr wrapper built on Rune.
 //!
-//! Layout: a header, the display map (each enabled output drawn where the
-//! compositor puts it — press to select, drag to move, edges snap), and under
-//! it the settings for the selected display: everything `wlr-randr` manages
-//! (enable, mode, custom mode, orientation, scale, adaptive sync, position).
-//! Changes apply immediately through one `wlr-randr` run each and are never
-//! saved: on NixOS the declarative configuration owns what restarts restore.
-//! All `wlr-randr` work runs on background threads and lands through an event
+//! Layout: a header, a picker for the connected displays, the display map (each enabled output
+//! drawn where the compositor puts it — press to select, drag to move, edges snap), and under it
+//! the settings for the selected display: everything `wlr-randr` manages (enable, mode, custom
+//! mode, orientation, scale, adaptive sync, position).
+//!
+//! Editing only stages a draft; nothing reaches the compositor until OK or Apply runs every
+//! staged change as one `wlr-randr` invocation, so all outputs land as a single configuration.
+//! A successful apply then asks for ten seconds to keep it, and restores the snapshot if the
+//! countdown runs out. Nothing is saved: on NixOS the declarative configuration owns what
+//! restarts restore. All `wlr-randr` work runs on background threads and lands through an event
 //! pipe that `poll` drains on the UI thread.
 mod desktop;
 mod randr;
@@ -20,8 +23,9 @@ use rune::{
 };
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, Divider, Kit, PaletteSeed, ScrollBar, Select,
-    Switch, TextInput, root,
+    SelectAppearance, Switch, TextInput, root,
 };
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -32,6 +36,8 @@ fn teal() -> rune::Color {
 /// The app id the desktop knows (Wayland app_id), matching the .desktop entry.
 const APP_ID: &str = "io.github.MiPSR.SuperSimpleRandR";
 const HEADER_HEIGHT: f32 = 52.0;
+/// The bottom bar's height, matching the reference app's footer.
+const FOOTER_HEIGHT: f32 = 56.0;
 const MAP_HEIGHT: f32 = 176.0;
 /// The smallest a display's card draws, whatever the map's scale.
 const MIN_CARD_W: f32 = 52.0;
@@ -43,8 +49,12 @@ const WATCH_INTERVAL: f64 = 3.0;
 /// How long to wait after a change before reading the compositor's state back,
 /// so the query sees what was just applied.
 const SETTLE: Duration = Duration::from_millis(250);
+/// How long an applied configuration has to be kept before it restores itself.
+const KEEP_SECONDS: u32 = 10;
 /// The mode list's custom-mode entry.
 const CUSTOM: &str = "Custom…";
+/// What the footer says while nothing is staged.
+const FOOTNOTE: &str = "Session-only changes · Nothing is saved. Configure your compositor declaratively in NixOS for persistent settings.";
 /// Common scale factors; the current one joins when it is not among them.
 const SCALE_STEPS: [f64; 11] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0];
 
@@ -58,9 +68,113 @@ enum Field {
 }
 
 enum Panel {
-    /// Turning off the only enabled display.
-    ConfirmOff(String),
+    /// Turning off the last lit displays; asked for at Apply time, when it would happen.
+    ConfirmOff {
+        /// The displays that would go dark, as one label.
+        names: String,
+        /// The footer button that asked, resumed when confirmed.
+        after: AfterApply,
+    },
+    /// The ten-second keep-or-revert countdown over a fresh apply.
+    Keep,
     Error(String),
+}
+
+/// One display's staged settings: what Apply would send, held until then.
+///
+/// `custom` is `Some` only while a custom mode typed by hand waits to be applied — `wlr-randr`
+/// never prints custom dimensions, so a read-back cannot tell us what is running.
+#[derive(Clone, Debug, PartialEq)]
+struct Draft {
+    enabled: bool,
+    mode: Option<randr::Mode>,
+    custom: Option<(i32, i32, Option<f64>)>,
+    transform: Transform,
+    scale: f64,
+    position: Option<(i32, i32)>,
+    adaptive_sync: Option<bool>,
+}
+
+impl Draft {
+    /// The draft that changes nothing: the applied state itself.
+    fn of(output: &Output) -> Self {
+        Self {
+            enabled: output.enabled,
+            mode: output.current_mode(),
+            custom: None,
+            transform: output.transform,
+            scale: output.scale,
+            position: output.position,
+            adaptive_sync: output.adaptive_sync,
+        }
+    }
+
+    /// The `wlr-randr` changes that take `applied` to this draft; empty when it already matches.
+    fn changes_against(&self, applied: &Output) -> Vec<Change> {
+        let mut changes = Vec::new();
+        if self.enabled != applied.enabled {
+            // Turning a display on lets the compositor pick its preferred mode and position;
+            // the read-back reports both, and the controls for them are locked while it is off.
+            changes.push(if self.enabled {
+                Change::On
+            } else {
+                Change::Off
+            });
+            return changes;
+        }
+        if !self.enabled {
+            return changes;
+        }
+        if let Some((width, height, refresh)) = self.custom {
+            changes.push(Change::CustomMode {
+                width,
+                height,
+                refresh,
+            });
+        } else if self.mode != applied.current_mode() {
+            changes.push(match self.mode {
+                Some(mode) => Change::Mode(mode),
+                // The draft lost its mode while the compositor still reports one.
+                None => Change::Preferred,
+            });
+        }
+        if self.transform != applied.transform {
+            changes.push(Change::Transform(self.transform));
+        }
+        if self.scale != applied.scale {
+            changes.push(Change::Scale(self.scale));
+        }
+        if let (Some(want), Some(have)) = (self.adaptive_sync, applied.adaptive_sync)
+            && want != have
+        {
+            changes.push(Change::AdaptiveSync(want));
+        }
+        if self.position != applied.position
+            && let Some((x, y)) = self.position
+        {
+            changes.push(Change::Position { x, y });
+        }
+        changes
+    }
+}
+
+/// The countdown over a freshly applied configuration, and what restores it.
+struct Keep {
+    /// The frame clock the countdown ends at; `poll` sets it on its first tick.
+    deadline: Option<f64>,
+    /// Whole seconds left, recomputed by `poll` for the dialog to draw.
+    remaining: u32,
+    /// The configuration read before the apply.
+    snapshot: Vec<Output>,
+}
+
+/// Which footer button a busy operation belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterApply {
+    /// Apply and leave the window open (Apply).
+    Stay,
+    /// Apply and close once the configuration is kept (OK).
+    Close,
 }
 
 /// A display drag in progress on the map.
@@ -80,8 +194,14 @@ enum UiEvent {
     },
     Applied {
         attempt: u64,
-        output: String,
-        change: Change,
+        batch: Vec<(String, Vec<Change>)>,
+        result: Result<(), String>,
+        fresh: Result<Vec<Output>, String>,
+        /// The configuration read before the apply, restored if the countdown runs out.
+        snapshot: Vec<Output>,
+    },
+    Reverted {
+        attempt: u64,
         result: Result<(), String>,
         fresh: Result<Vec<Output>, String>,
     },
@@ -113,12 +233,19 @@ struct State {
     icon_cache: Option<Arc<ImageCache>>,
     /// The compositor's outputs; `None` while the first query runs.
     outputs: Option<Vec<Output>>,
+    /// Staged settings per display name; the compositor knows nothing of these until Apply.
+    pending: HashMap<String, Draft>,
     selected: Option<String>,
     load_error: Option<String>,
     status: String,
-    busy: Option<(String, Change)>,
+    /// The batch currently running, or `None`.
+    busy: Option<Vec<(String, Vec<Change>)>>,
     open: Option<Field>,
     dialog: Option<Panel>,
+    /// The keep countdown; `Some` exactly while [`Panel::Keep`] is up.
+    keep: Option<Keep>,
+    /// Whether a successful apply closes the window once it is kept (OK).
+    after_apply: Option<AfterApply>,
     dark: bool,
     custom_open: bool,
     custom: TextEdit,
@@ -145,12 +272,15 @@ impl Default for State {
         Self {
             icon_cache: None,
             outputs: None,
+            pending: HashMap::new(),
             selected: None,
             load_error: None,
             status: String::new(),
             busy: None,
             open: None,
             dialog: None,
+            keep: None,
+            after_apply: None,
             dark: true,
             custom_open: false,
             custom: TextEdit::new(""),
@@ -173,8 +303,10 @@ impl Default for State {
 }
 
 impl State {
+    /// Whether the app may take an edit or start work: nothing running, nothing modal, and no
+    /// countdown waiting to decide whether the last apply stays.
     fn available(&self) -> bool {
-        self.busy.is_none() && self.dialog.is_none()
+        self.busy.is_none() && self.dialog.is_none() && self.keep.is_none()
     }
 
     fn output(&self, name: &str) -> Option<&Output> {
@@ -185,12 +317,71 @@ impl State {
         self.output(self.selected.as_deref()?)
     }
 
+    /// The selected display's draft: its staged settings, or the applied state when nothing has
+    /// been staged for it yet.
+    fn current_draft(&self) -> Option<Draft> {
+        let output = self.selected_output()?;
+        Some(
+            self.pending
+                .get(&output.name)
+                .cloned()
+                .unwrap_or_else(|| Draft::of(output)),
+        )
+    }
+
+    /// Every display's staged changes that differ from what the compositor runs, in the order the
+    /// outputs are listed.
+    fn staged(&self) -> Vec<(String, Vec<Change>)> {
+        let Some(outputs) = &self.outputs else {
+            return Vec::new();
+        };
+        outputs
+            .iter()
+            .filter_map(|output| {
+                let draft = self.pending.get(&output.name)?;
+                let changes = draft.changes_against(output);
+                (!changes.is_empty()).then(|| (output.name.clone(), changes))
+            })
+            .collect()
+    }
+
+    fn dirty(&self) -> bool {
+        !self.staged().is_empty()
+    }
+
+    /// Whether anything staged differs from what the compositor runs for `name`.
+    fn has_pending(&self, name: &str) -> bool {
+        let Some(applied) = self.output(name) else {
+            return false;
+        };
+        self.pending
+            .get(name)
+            .is_some_and(|draft| !draft.changes_against(applied).is_empty())
+    }
+
     /// How many outputs are on; for guarding the last one off.
     fn enabled_count(&self) -> usize {
         self.outputs
             .as_ref()
             .map(|o| o.iter().filter(|o| o.enabled).count())
             .unwrap_or(0)
+    }
+
+    /// The outputs as the map draws them: the applied layout with any staged position in it, so a
+    /// drag that has not been applied still lands where it was dropped.
+    fn effective_outputs(&self) -> Vec<Output> {
+        let Some(outputs) = &self.outputs else {
+            return Vec::new();
+        };
+        let mut list = outputs.clone();
+        for output in &mut list {
+            if let Some(draft) = self.pending.get(&output.name)
+                && let Some(position) = draft.position
+            {
+                output.position = Some(position);
+            }
+        }
+        list
     }
 }
 
@@ -244,8 +435,36 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let Some(event) = event else { break };
         changed |= apply_event(s, event, tx);
     }
+    // The keep countdown: wake once a second so the dialog's counter ticks, and restore the
+    // snapshot when it runs out.
+    if s.keep.is_some() {
+        let deadline = match s.keep.as_ref().and_then(|k| k.deadline) {
+            Some(deadline) => deadline,
+            None => {
+                let remaining = s.keep.as_ref().map_or(KEEP_SECONDS, |k| k.remaining) as f64;
+                let deadline = now + remaining;
+                if let Some(keep) = s.keep.as_mut() {
+                    keep.deadline = Some(deadline);
+                }
+                deadline
+            }
+        };
+        if now >= deadline {
+            changed |= start_revert(s);
+        } else {
+            let left = (deadline - now).ceil() as u32;
+            if let Some(keep) = s.keep.as_mut()
+                && keep.remaining != left
+            {
+                keep.remaining = left;
+                changed = true;
+            }
+            tx.wake_at(deadline.min(now + 1.0));
+        }
+    }
     // Periodic silent re-read of the compositor's state, for changes made
-    // outside this app.
+    // outside this app. Staged edits wait: a reload would have nothing to say
+    // about them, and re-seeding the fields from the compositor would drop them.
     match s.watch_due {
         None => {
             let due = now + WATCH_INTERVAL;
@@ -258,7 +477,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             tx.wake_at(next);
             if s.demo || s.outputs.is_none() {
                 // A snapshot scene owns its data; nothing to watch yet.
-            } else if s.available() && s.drag.is_none() && s.open.is_none() {
+            } else if s.available() && s.drag.is_none() && s.open.is_none() && !s.dirty() {
                 changed |= start_load(s, true);
             } else {
                 s.reload_pending = true;
@@ -270,6 +489,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         && s.available()
         && s.drag.is_none()
         && s.open.is_none()
+        && !s.dirty()
         && s.outputs.is_some()
         && !s.demo
     {
@@ -286,7 +506,7 @@ fn on_key(s: &mut State, _event: &KeyEvent, _tx: &mut Tx) -> bool {
     false
 }
 
-fn apply_event(s: &mut State, event: UiEvent, tx: &mut Tx) -> bool {
+fn apply_event(s: &mut State, event: UiEvent, _tx: &mut Tx) -> bool {
     match event {
         UiEvent::Loaded {
             attempt,
@@ -302,23 +522,21 @@ fn apply_event(s: &mut State, event: UiEvent, tx: &mut Tx) -> bool {
         UiEvent::Loaded { .. } => false,
         UiEvent::Applied {
             attempt,
-            output,
-            change,
+            batch,
             result,
             fresh,
+            snapshot,
         } if attempt == s.attempt => {
             s.busy = None;
-            let applied = match result {
-                Ok(()) => {
-                    s.status = format!("{output}: {}", change.describe());
-                    true
-                }
+            match result {
+                Ok(()) => begin_keep(s, &batch, snapshot),
                 Err(error) => {
+                    // The drafts stay: whatever the compositor rejected is still staged.
+                    s.after_apply = None;
                     s.status = "Failed".into();
                     s.dialog = Some(Panel::Error(error));
-                    true
                 }
-            };
+            }
             match fresh {
                 Ok(outputs) => {
                     install(s, outputs, true);
@@ -329,10 +547,41 @@ fn apply_event(s: &mut State, event: UiEvent, tx: &mut Tx) -> bool {
                     s.load_error = Some(error);
                 }
             }
-            let _ = tx;
-            applied
+            true
         }
         UiEvent::Applied { .. } => false,
+        UiEvent::Reverted {
+            attempt,
+            result,
+            fresh,
+        } if attempt == s.attempt => {
+            s.busy = None;
+            s.keep = None;
+            s.after_apply = None;
+            s.pending.clear();
+            s.dialog = match result {
+                Ok(()) => {
+                    s.status = "Reverted to the previous settings".into();
+                    None
+                }
+                Err(error) => {
+                    s.status = "Revert failed".into();
+                    Some(Panel::Error(error))
+                }
+            };
+            match fresh {
+                Ok(outputs) => {
+                    install(s, outputs, true);
+                    s.load_error = None;
+                }
+                Err(error) => {
+                    s.status = "Reverted, but refreshing display state failed".into();
+                    s.load_error = Some(error);
+                }
+            }
+            true
+        }
+        UiEvent::Reverted { .. } => false,
         UiEvent::Appearance(dark) => {
             if s.demo {
                 return false;
@@ -397,27 +646,38 @@ fn install(s: &mut State, outputs: Vec<Output>, refresh_inputs: bool) {
             .or_else(|| outputs.first())
             .map(|o| o.name.clone());
     }
+    // Staged settings for displays that disappeared go with them; the rest are kept, so a
+    // refresh never throws away edits that have not been applied.
+    s.pending
+        .retain(|name, _| outputs.iter().any(|o| &o.name == name));
     s.outputs = Some(outputs);
     if refresh_inputs || previous_selection != s.selected {
         rebuild_inputs(s);
-    } else if untouched_position {
-        if let Some((x, y)) = s.selected_output().and_then(|o| o.position) {
-            s.pos_x = TextEdit::new(x.to_string());
-            s.pos_y = TextEdit::new(y.to_string());
-        }
+    } else if untouched_position && let Some((x, y)) = s.selected_output().and_then(|o| o.position)
+    {
+        s.pos_x = TextEdit::new(x.to_string());
+        s.pos_y = TextEdit::new(y.to_string());
     }
 }
 
-/// The settings fields track the selected display's actual state.
+/// The settings fields track the selected display's draft: what is staged for it, or — when
+/// nothing is — what the compositor runs.
 fn rebuild_inputs(s: &mut State) {
-    let Some(output) = s.selected_output().cloned() else {
+    let Some(draft) = s.current_draft() else {
         return;
     };
-    let (x, y) = output.position.unwrap_or((0, 0));
+    let (x, y) = draft.position.unwrap_or((0, 0));
     s.pos_x = TextEdit::new(x.to_string());
     s.pos_y = TextEdit::new(y.to_string());
-    s.scale_input = TextEdit::new(randr::format_scale(output.scale));
-    s.custom_open = output.is_custom();
+    s.scale_input = TextEdit::new(randr::format_scale(draft.scale));
+    s.custom = TextEdit::new(match draft.custom {
+        Some((width, height, Some(hz))) => format!("{width}x{height}@{hz}"),
+        Some((width, height, None)) => format!("{width}x{height}"),
+        // `wlr-randr` never prints the dimensions of a custom mode that is already running.
+        None => String::new(),
+    });
+    let applied_custom = s.selected_output().is_some_and(|o| o.is_custom());
+    s.custom_open = applied_custom || draft.custom.is_some();
 }
 
 fn start_load(s: &mut State, silent: bool) -> bool {
@@ -438,34 +698,198 @@ fn start_load(s: &mut State, silent: bool) -> bool {
     true
 }
 
-/// Runs one `wlr-randr` change for the selected output, then reads the
-/// compositor's state back once it has had a moment to settle.
-fn start_apply(s: &mut State, change: &Change) -> bool {
-    let Some(output) = s.selected_output() else {
-        return false;
-    };
-    if !s.available() {
+/// One line naming every display and change in `batch`, for the status line.
+fn describe_batch(batch: &[(String, Vec<Change>)]) -> String {
+    batch
+        .iter()
+        .map(|(name, changes)| {
+            let parts: Vec<_> = changes.iter().map(Change::describe).collect();
+            format!("{name}: {}", parts.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The displays `batch` would turn off when they are the last ones still lit, as one label for
+/// the confirmation; `None` when some display would stay on.
+fn last_display_off(s: &State, batch: &[(String, Vec<Change>)]) -> Option<String> {
+    let mut lit = s.enabled_count() as i64;
+    let mut off = Vec::new();
+    for (name, changes) in batch {
+        if changes.iter().any(|c| matches!(c, Change::Off))
+            && s.output(name).is_some_and(|o| o.enabled)
+        {
+            lit -= 1;
+            off.push(name.clone());
+        }
+    }
+    (!off.is_empty() && lit <= 0).then(|| off.join(", "))
+}
+
+/// Runs every staged change as one `wlr-randr` invocation, then reads the compositor's state
+/// back once it has had a moment to settle. On success the snapshot taken here becomes what the
+/// keep countdown restores.
+fn start_apply(s: &mut State, batch: Vec<(String, Vec<Change>)>, after: AfterApply) -> bool {
+    if batch.is_empty() || !s.available() {
         return false;
     }
-    let name = output.name.clone();
+    let snapshot = s.outputs.clone().unwrap_or_default();
     s.attempt += 1;
     let attempt = s.attempt;
-    s.busy = Some((name.clone(), change.clone()));
-    s.status = format!("Applying to {name}…");
+    s.busy = Some(batch.clone());
+    s.after_apply = Some(after);
+    s.status = format!("Applying: {}", describe_batch(&batch));
     if s.demo {
+        // A snapshot scene never runs `wlr-randr`; it takes the staged edits as applied and
+        // moves its own outputs along, so the countdown has something real to undo.
+        s.busy = None;
+        let mut fresh = s.outputs.clone().unwrap_or_default();
+        apply_batch_locally(&mut fresh, &batch);
+        begin_keep(s, &batch, snapshot);
+        install(s, fresh, true);
         return true;
     }
     let pipe = s.events.clone();
-    let argv = randr::command(&name, change);
-    let change = change.clone();
+    let argv = randr::command_batch(&batch);
     std::thread::spawn(move || {
         let result = randr::exec(&argv[1..]).map(|_| ());
         std::thread::sleep(SETTLE);
         let fresh = randr::query();
         pipe.send(UiEvent::Applied {
             attempt,
-            output: name,
-            change,
+            batch,
+            result,
+            fresh,
+            snapshot,
+        });
+    });
+    true
+}
+
+/// The configuration is running: drop the drafts, open the keep countdown over the snapshot the
+/// apply was made against.
+fn begin_keep(s: &mut State, batch: &[(String, Vec<Change>)], snapshot: Vec<Output>) {
+    s.pending.clear();
+    s.status = format!("Applied: {}", describe_batch(batch));
+    s.keep = Some(Keep {
+        deadline: None,
+        remaining: KEEP_SECONDS,
+        snapshot,
+    });
+    s.dialog = Some(Panel::Keep);
+}
+
+/// The next user interaction clears the status line.
+fn interact(s: &mut State) {
+    s.status.clear();
+}
+
+/// Stages `edit` on the selected display's draft, seeding it from the applied state the first
+/// time anything is staged for that display. Nothing here reaches the compositor.
+fn stage<F: FnOnce(&mut Draft)>(s: &mut State, edit: F) -> bool {
+    let Some(name) = s.selected.clone() else {
+        return false;
+    };
+    let Some(applied) = s.output(&name).cloned() else {
+        return false;
+    };
+    edit(s.pending.entry(name).or_insert_with(|| Draft::of(&applied)));
+    true
+}
+
+/// Everything staged, in one run; asks first when that run would leave no display lit.
+fn apply_after(s: &mut State, after: AfterApply) {
+    interact(s);
+    if !s.available() {
+        return;
+    }
+    let batch = s.staged();
+    if batch.is_empty() {
+        return;
+    }
+    if let Some(names) = last_display_off(s, &batch) {
+        s.dialog = Some(Panel::ConfirmOff { names, after });
+        return;
+    }
+    start_apply(s, batch, after);
+}
+
+fn ok_pressed(s: &mut State, tx: &mut Tx) {
+    interact(s);
+    if !s.available() {
+        return;
+    }
+    if s.dirty() {
+        apply_after(s, AfterApply::Close);
+    } else {
+        tx.close_window();
+    }
+}
+
+fn cancel_pressed(s: &mut State, tx: &mut Tx) {
+    interact(s);
+    if s.available() {
+        tx.close_window();
+    }
+}
+
+/// The header's Revert: throw away everything staged, change nothing.
+fn discard_pressed(s: &mut State) {
+    interact(s);
+    if !s.available() || !s.dirty() {
+        return;
+    }
+    s.pending.clear();
+    rebuild_inputs(s);
+    s.status = "Changes discarded".into();
+}
+
+/// The keep countdown's acceptance: the configuration stays, and OK's window closes.
+fn keep_pressed(s: &mut State, tx: &mut Tx) {
+    interact(s);
+    let close = s.after_apply.take() == Some(AfterApply::Close);
+    s.keep = None;
+    s.dialog = None;
+    s.status = "Kept".into();
+    if close {
+        tx.close_window();
+    }
+}
+
+/// Restores the configuration read before the last apply: the countdown expiring, Revert now,
+/// or Escape on the keep dialog.
+fn start_revert(s: &mut State) -> bool {
+    let Some(keep) = s.keep.take() else {
+        return false;
+    };
+    s.dialog = None;
+    s.after_apply = None;
+    s.pending.clear();
+    let batch = randr::restore(&s.outputs.clone().unwrap_or_default(), &keep.snapshot);
+    if batch.is_empty() {
+        s.status = "Nothing to revert".into();
+        return true;
+    }
+    s.attempt += 1;
+    let attempt = s.attempt;
+    s.busy = Some(batch.clone());
+    s.status = "Reverting…".into();
+    if s.demo {
+        let mut fresh = s.outputs.clone().unwrap_or_default();
+        apply_batch_locally(&mut fresh, &batch);
+        s.busy = None;
+        install(s, fresh, true);
+        s.status = "Reverted to the previous settings".into();
+        return true;
+    }
+    let pipe = s.events.clone();
+    let argv = randr::command_batch(&batch);
+    std::thread::spawn(move || {
+        let result = randr::exec(&argv[1..]).map(|_| ());
+        std::thread::sleep(SETTLE);
+        let fresh = randr::query();
+        pipe.send(UiEvent::Reverted {
+            attempt,
             result,
             fresh,
         });
@@ -473,9 +897,51 @@ fn start_apply(s: &mut State, change: &Change) -> bool {
     true
 }
 
-/// The next user interaction clears the status line.
-fn interact(s: &mut State) {
-    s.status.clear();
+/// What `wlr-randr` would have done to `outputs`, for a snapshot scene that never runs it.
+fn apply_batch_locally(outputs: &mut [Output], batch: &[(String, Vec<Change>)]) {
+    for (name, changes) in batch {
+        let Some(output) = outputs.iter_mut().find(|o| &o.name == name) else {
+            continue;
+        };
+        for change in changes {
+            match change {
+                Change::On => {
+                    output.enabled = true;
+                    set_current_mode(output, output.modes.iter().position(|m| m.preferred));
+                    if output.position.is_none() {
+                        output.position = Some((0, 0));
+                    }
+                }
+                Change::Off => {
+                    output.enabled = false;
+                    output.position = None;
+                    for mode in &mut output.modes {
+                        mode.current = false;
+                    }
+                }
+                Change::Preferred => {
+                    set_current_mode(output, output.modes.iter().position(|m| m.preferred));
+                }
+                Change::Mode(mode) => {
+                    set_current_mode(output, output.modes.iter().position(|m| m == mode));
+                }
+                // Custom dimensions never come back from `wlr-randr`, so the scene can only
+                // show that no listed mode is current.
+                Change::CustomMode { .. } => set_current_mode(output, None),
+                Change::Position { x, y } => output.position = Some((*x, *y)),
+                Change::Transform(transform) => output.transform = *transform,
+                Change::Scale(scale) => output.scale = *scale,
+                Change::AdaptiveSync(value) => output.adaptive_sync = Some(*value),
+            }
+        }
+    }
+}
+
+/// Marks the mode at `index` the only current one; `None` leaves every listed mode unmarked.
+fn set_current_mode(output: &mut Output, index: Option<usize>) {
+    for (i, mode) in output.modes.iter_mut().enumerate() {
+        mode.current = Some(i) == index;
+    }
 }
 
 fn select_output(s: &mut State, name: &str) {
@@ -484,7 +950,6 @@ fn select_output(s: &mut State, name: &str) {
     }
     s.selected = Some(name.to_string());
     s.open = None;
-    s.custom = TextEdit::new("");
     rebuild_inputs(s);
 }
 
@@ -492,6 +957,8 @@ fn retry_load(s: &mut State) {
     interact(s);
     s.load_error = None;
     s.outputs = None;
+    // Nothing to diff against, so the old drafts must not resurface after the reload.
+    s.pending.clear();
     start_load(s, false);
 }
 
@@ -506,30 +973,22 @@ fn close_field(s: &mut State, field: Field) {
     }
 }
 
-/// The Enabled switch: off goes through a confirmation when it is the only
-/// display still on.
+/// The Enabled switch: stages on or off. Turning off the last lit display is asked for at Apply
+/// time, when the screen would actually go dark.
 fn toggle_enabled(s: &mut State) {
     interact(s);
-    let Some(output) = s.selected_output().cloned() else {
-        return;
-    };
     if !s.available() {
         return;
     }
-    if output.enabled {
-        if s.enabled_count() <= 1 {
-            s.dialog = Some(Panel::ConfirmOff(output.name.clone()));
-            return;
-        }
-        start_apply(s, &Change::Off);
-    } else {
-        start_apply(s, &Change::On);
-    }
+    stage(s, |draft| draft.enabled = !draft.enabled);
 }
 
 fn choose_mode(s: &mut State, label: &str) {
     s.open = None;
     interact(s);
+    if !s.available() {
+        return;
+    }
     let Some(output) = s.selected_output().cloned() else {
         return;
     };
@@ -541,28 +1000,48 @@ fn choose_mode(s: &mut State, label: &str) {
         // The list changed under a stale menu; the next reload re-renders it.
         return;
     };
-    start_apply(s, &Change::Mode(mode));
+    s.custom_open = false;
+    stage(s, |draft| {
+        draft.mode = Some(mode);
+        draft.custom = None;
+    });
 }
 
 fn choose_transform(s: &mut State, label: &str) {
     s.open = None;
     interact(s);
+    if !s.available() {
+        return;
+    }
     let Some(transform) = Transform::from_label(label) else {
         return;
     };
-    start_apply(s, &Change::Transform(transform));
+    stage(s, |draft| draft.transform = transform);
 }
 
 fn choose_scale(s: &mut State, label: &str) {
     s.open = None;
     interact(s);
+    if !s.available() {
+        return;
+    }
     let Ok(scale) = label.parse::<f64>() else {
         return;
     };
     if !scale.is_finite() || scale <= 0.0 {
         return;
     }
-    start_apply(s, &Change::Scale(scale));
+    stage(s, |draft| draft.scale = scale);
+}
+
+/// One dropdown entry: the display's label with its state, so an off display is one of the
+/// connected screens rather than a list of its own.
+fn picker_label(output: &Output) -> String {
+    format!(
+        "{} ({})",
+        output.label(),
+        if output.enabled { "on" } else { "off" }
+    )
 }
 
 fn choose_display(s: &mut State, label: &str) {
@@ -571,7 +1050,7 @@ fn choose_display(s: &mut State, label: &str) {
     let Some(outputs) = s.outputs.clone() else {
         return;
     };
-    let Some(output) = outputs.iter().find(|o| o.label() == label) else {
+    let Some(output) = outputs.iter().find(|o| picker_label(o) == label) else {
         return;
     };
     select_output(s, &output.name);
@@ -579,27 +1058,43 @@ fn choose_display(s: &mut State, label: &str) {
 
 fn preferred_pressed(s: &mut State) {
     interact(s);
-    start_apply(s, &Change::Preferred);
+    if !s.available() {
+        return;
+    }
+    let Some(output) = s.selected_output().cloned() else {
+        return;
+    };
+    let Some(mode) = output.modes.iter().copied().find(|m| m.preferred) else {
+        return;
+    };
+    s.custom_open = false;
+    stage(s, |draft| {
+        draft.mode = Some(mode);
+        draft.custom = None;
+    });
 }
 
 fn custom_pressed(s: &mut State) {
     interact(s);
+    if !s.available() {
+        return;
+    }
     let Some((width, height, refresh)) = parse_mode_text(&s.custom.text) else {
         s.status = "Invalid custom mode — try 1920x1080 or 1920x1080@60".into();
         return;
     };
-    start_apply(
-        s,
-        &Change::CustomMode {
-            width,
-            height,
-            refresh,
-        },
-    );
+    s.custom_open = true;
+    stage(s, |draft| {
+        draft.mode = None;
+        draft.custom = Some((width, height, refresh));
+    });
 }
 
 fn position_pressed(s: &mut State) {
     interact(s);
+    if !s.available() {
+        return;
+    }
     let Some(output) = s.selected_output().cloned() else {
         return;
     };
@@ -610,32 +1105,36 @@ fn position_pressed(s: &mut State) {
         s.status = "Invalid position".into();
         return;
     };
-    if !output.enabled {
+    let enabled = s
+        .current_draft()
+        .map_or(output.enabled, |draft| draft.enabled);
+    if !enabled {
         s.status = "Turn the display on first".into();
         return;
     }
-    start_apply(s, &Change::Position { x, y });
+    stage(s, |draft| draft.position = Some((x, y)));
 }
 
 fn adaptive_sync_toggled(s: &mut State) {
     interact(s);
-    let Some(output) = s.selected_output().cloned() else {
+    if !s.available() {
+        return;
+    }
+    let Some(current) = s.current_draft().and_then(|draft| draft.adaptive_sync) else {
         return;
     };
-    let Some(current) = output.adaptive_sync else {
-        return;
-    };
-    start_apply(s, &Change::AdaptiveSync(!current));
+    stage(s, |draft| draft.adaptive_sync = Some(!current));
 }
 
-fn confirm_off(s: &mut State) {
+/// The confirmation for turning off the last lit display: now that it is confirmed, run the
+/// batch that asked for it.
+fn confirm_off(s: &mut State, after: AfterApply) {
     interact(s);
-    if let Some(Panel::ConfirmOff(name)) = s.dialog.take() {
-        if s.output(&name).is_some_and(|o| o.enabled) {
-            select_output(s, &name);
-            start_apply(s, &Change::Off);
-        }
-    }
+    let Some(Panel::ConfirmOff { .. }) = s.dialog.take() else {
+        return;
+    };
+    let batch = s.staged();
+    start_apply(s, batch, after);
 }
 
 /// Where the compositor's logical coordinates land in the map canvas.
@@ -695,8 +1194,8 @@ fn map_layout(outputs: &[Output], map: [f32; 2]) -> MapLayout {
     }
 }
 
-/// One display drag on the map: Down selects and anchors, Move snaps, Up
-/// applies the settled position.
+/// One display drag on the map: Down selects and anchors, Move snaps, Up stages the settled
+/// position for Apply.
 fn drag_monitor(s: &mut State, name: &str, d: &Drag, _tx: &mut Tx) {
     if !s.available() {
         s.drag = None;
@@ -705,7 +1204,11 @@ fn drag_monitor(s: &mut State, name: &str, d: &Drag, _tx: &mut Tx) {
     match d.phase {
         Phase::Down => {
             select_output(s, name);
-            let position = s.output(name).and_then(|o| o.position);
+            let position = s
+                .effective_outputs()
+                .into_iter()
+                .find(|o| o.name == name)
+                .and_then(|o| o.position);
             if let Some(start) = position {
                 s.drag = Some(DragState {
                     output: name.to_string(),
@@ -716,9 +1219,7 @@ fn drag_monitor(s: &mut State, name: &str, d: &Drag, _tx: &mut Tx) {
             }
         }
         Phase::Move => {
-            let Some(outputs) = s.outputs.clone() else {
-                return;
-            };
+            let outputs = s.effective_outputs();
             let layout = map_layout(&outputs, s.map_size);
             if layout.scale <= 0.0 {
                 return;
@@ -752,13 +1253,8 @@ fn drag_monitor(s: &mut State, name: &str, d: &Drag, _tx: &mut Tx) {
             let Some(drag) = s.drag.take() else { return };
             if drag.output == name && !d.cancelled() && drag.moved && drag.current != drag.start {
                 s.selected = Some(name.to_string());
-                start_apply(
-                    s,
-                    &Change::Position {
-                        x: drag.current.0,
-                        y: drag.current.1,
-                    },
-                );
+                interact(s);
+                stage(s, |draft| draft.position = Some(drag.current));
             }
         }
     }
@@ -774,10 +1270,11 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(t.bg)
         .child(header(s, &k))
-        .child(Divider::horizontal().build(&k))
+        .child(display_picker(s, &k, &mut layer))
         .child(map_section(s, &k, &t))
+        .child(settings_area(s, &k, &t, &mut layer))
         .child(Divider::horizontal().build(&k))
-        .child(settings_area(s, &k, &t, &mut layer));
+        .child(footer(s, &k));
     dialog_layer(s, &k, &mut layer);
     root(content, layer).on_press(|s: &mut State| interact(s))
 }
@@ -822,6 +1319,14 @@ fn header(s: &State, k: &Kit) -> El {
                 .min_w(0.0),
         )
         .child(
+            Button::new("Revert")
+                .control_size(ControlSize::Small)
+                .disabled(!s.available() || !s.dirty())
+                .on_press(|s: &mut State| discard_pressed(s))
+                .build(k)
+                .key("revert"),
+        )
+        .child(
             Button::new("Refresh")
                 .control_size(ControlSize::Small)
                 .disabled(!s.available())
@@ -834,13 +1339,38 @@ fn header(s: &State, k: &Kit) -> El {
         )
 }
 
-/// The display map and, under it, a chip for every display that is off.
+/// The header's row of connected displays as one wide dropdown, in the same band the reference
+/// app puts its search field: every connected screen, on or off, in one list.
+fn display_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let Some(outputs) = &s.outputs else {
+        return col().key("picker").w_full().px(20.0).pb(8.0);
+    };
+    let options: Vec<String> = outputs.iter().map(picker_label).collect();
+    let current = s.selected_output().map(picker_label);
+    col().key("picker").w_full().px(20.0).pb(8.0).child(
+        Select::new("display-select", &options)
+            .appearance(SelectAppearance::Field)
+            .fill()
+            .menu_width(840.0)
+            .current(current.as_deref())
+            .placeholder("Select a display")
+            .label("Display")
+            .open(s.open == Some(Field::Display))
+            .on_toggle(|s: &mut State| toggle_field(s, Field::Display))
+            .on_close(|s: &mut State| close_field(s, Field::Display))
+            .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| choose_display(s, label))
+            .disabled(!s.available() || options.is_empty())
+            .build(k, layer),
+    )
+}
+
+/// The display map and, under it, the settings for the selected display.
 fn map_section(s: &State, k: &Kit, t: &Theme) -> El {
     let hint = match s.drag {
-        Some(_) => "Release to apply",
+        Some(_) => "Release to stage the new position",
         None => "Press to select · drag to move",
     };
-    let mut section = col()
+    col()
         .key("map-section")
         .w_full()
         .pl(20.0)
@@ -865,13 +1395,7 @@ fn map_section(s: &State, k: &Kit, t: &Theme) -> El {
                         .color(k.c.text_faint),
                 ),
         )
-        .child(map_canvas(s, k, t));
-    if let Some(outputs) = &s.outputs
-        && outputs.iter().any(|o| !o.enabled)
-    {
-        section = section.child(disabled_chips(s, k));
-    }
-    section
+        .child(map_canvas(s, k, t))
 }
 
 fn map_canvas(s: &State, k: &Kit, t: &Theme) -> El {
@@ -905,7 +1429,10 @@ fn map_canvas(s: &State, k: &Kit, t: &Theme) -> El {
                 .color(t.text_secondary),
         );
     }
-    let layout = map_layout(outputs, s.map_size);
+    // The applied layout with any staged position in it, so a drag that has not been applied
+    // still lands where it was dropped.
+    let outputs = s.effective_outputs();
+    let layout = map_layout(&outputs, s.map_size);
     if layout.scale <= 0.0 {
         return canvas.center().child(
             text("Every display is off")
@@ -941,8 +1468,12 @@ fn monitor_card(s: &State, k: &Kit, t: &Theme, output: &Output, layout: &MapLayo
     let left = cx - w / 2.0;
     let top = cy - h / 2.0;
     let accent = teal();
+    let staged = s.has_pending(&name);
     let border = if selected || dragging {
         (if dragging { 2.5 } else { 2.0 }, accent)
+    } else if staged {
+        // Something for this display is staged but not applied yet.
+        (1.5, accent)
     } else {
         (1.25, k.c.border_muted)
     };
@@ -1013,44 +1544,6 @@ fn monitor_card(s: &State, k: &Kit, t: &Theme, output: &Output, layout: &MapLayo
     card
 }
 
-/// Chips for the displays that are off; pressing one selects it for editing.
-fn disabled_chips(s: &State, k: &Kit) -> El {
-    let Some(outputs) = &s.outputs else {
-        return el();
-    };
-    let chips: Vec<El> = outputs
-        .iter()
-        .filter(|o| !o.enabled)
-        .map(|o| {
-            let name = o.name.clone();
-            let caption = format!("{name} — off");
-            k.interactive(
-                el().key(format!("chip-{name}"))
-                    .role("button")
-                    .label(format!("Select the off display {name}"))
-                    .focusable(true)
-                    .h(28.0)
-                    .pl(10.0)
-                    .pr(10.0)
-                    .center_y()
-                    .radius(k.radius.sm)
-                    .border(1.0, k.c.border_muted)
-                    .on_press(move |s: &mut State| {
-                        interact(s);
-                        select_output(s, &name);
-                    })
-                    .child(text(caption).font(k.ty.ui_compact).color(k.c.text_muted)),
-            )
-        })
-        .collect();
-    row()
-        .key("disabled-chips")
-        .gap(6.0)
-        .center_y()
-        .child(text("Off:").font(k.ty.small).color(k.c.text_faint))
-        .children(chips)
-}
-
 fn settings_area(s: &State, k: &Kit, t: &Theme, layer: &mut Vec<El>) -> El {
     let mut area = col()
         .key("settings")
@@ -1112,7 +1605,6 @@ fn settings_area(s: &State, k: &Kit, t: &Theme, layer: &mut Vec<El>) -> El {
             }
         }
     }
-    body = body.child(footnote(s, k));
     area = area.child(body).scroll_bar(k);
     // The selects mount their listboxes as overlays over everything.
     col().w_full().grow(1.0).min_h(0.0).px(20.0).child(area)
@@ -1170,28 +1662,6 @@ fn settings_rows(s: &State, k: &Kit, t: &Theme, layer: &mut Vec<El>) -> Vec<El> 
                     .max_w(520.0),
             ),
     );
-
-    // Which display the panel edits.
-    if let Some(outputs) = &s.outputs {
-        let options: Vec<String> = outputs.iter().map(|o| o.label()).collect();
-        let current = output.label();
-        rows.push(setting_row(
-            "display",
-            "Display",
-            Select::new("display-select", &options)
-                .current(Some(&current))
-                .width(300.0)
-                .label("Display")
-                .open(s.open == Some(Field::Display))
-                .on_toggle(|s: &mut State| toggle_field(s, Field::Display))
-                .on_close(|s: &mut State| close_field(s, Field::Display))
-                .on_choose(|s: &mut State, label: &str, _tx: &mut Tx| choose_display(s, label))
-                .disabled(lock)
-                .build(k, layer),
-            k,
-            t,
-        ));
-    }
 
     // Enable.
     rows.push(setting_row(
@@ -1441,28 +1911,85 @@ fn setting_row(key: &str, label: &str, control: El, k: &Kit, t: &Theme) -> El {
         .child(control)
 }
 
-fn footnote(_s: &State, k: &Kit) -> El {
-    col()
-        .key("footnote")
-        .w_full()
-        .pt(10.0)
-        .pb(4.0)
-        .gap(6.0)
-        .child(Divider::horizontal().build(k))
-        .child(
-            text("Session-only changes · Nothing is saved. Configure your compositor declaratively in NixOS for persistent settings.")
-                .wrap()
-                .font(k.ty.small)
-                .color(k.c.text_faint),
+/// The bottom bar: what is staged on the left, the actions on the right — the same shape the
+/// reference app's footer has.
+fn footer(s: &State, k: &Kit) -> El {
+    let lock = !s.available();
+    let dirty = s.dirty();
+    let staged = s.staged();
+    let (note, note_color) = if dirty {
+        (
+            format!("Staged: {}", describe_batch(&staged)),
+            k.c.text_accent,
         )
+    } else {
+        (FOOTNOTE.to_string(), k.c.text_faint)
+    };
+    row()
+        .key("footer")
+        .h(FOOTER_HEIGHT)
+        .w_full()
+        .pl(16.0)
+        .pr(16.0)
+        .gap(12.0)
+        .center_y()
+        .justify_between()
+        .child(
+            text(note)
+                .key("footer-note")
+                .font(k.ty.small)
+                .color(note_color)
+                .truncate()
+                .shrink()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            row()
+                .key("footer-actions")
+                .gap(8.0)
+                .center_y()
+                .child(
+                    Button::new("OK")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Regular)
+                        .disabled(lock)
+                        .on_press_tx(|s: &mut State, tx: &mut Tx| ok_pressed(s, tx))
+                        .build(k)
+                        .key("ok"),
+                )
+                .child(
+                    Button::new("Cancel")
+                        .control_size(ControlSize::Regular)
+                        .disabled(lock || !dirty)
+                        .on_press_tx(|s: &mut State, tx: &mut Tx| cancel_pressed(s, tx))
+                        .build(k)
+                        .key("cancel"),
+                )
+                .child(
+                    Button::new("Apply")
+                        .control_size(ControlSize::Regular)
+                        .disabled(lock || !dirty)
+                        .on_press(|s: &mut State| apply_pressed(s))
+                        .build(k)
+                        .key("apply"),
+                ),
+        )
+}
+
+/// Apply everything staged and leave the window open.
+fn apply_pressed(s: &mut State) {
+    apply_after(s, AfterApply::Stay);
 }
 
 fn dialog_layer(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let Some(dialog) = &s.dialog else { return };
     match dialog {
-        Panel::ConfirmOff(name) => {
+        Panel::ConfirmOff { names, after } => {
+            let names = names.clone();
+            let after = *after;
             Dialog::new("confirm-off", "Turn off the only display?")
-                .description(name.clone())
+                .description(names.clone())
                 .fit()
                 .open(true)
                 .on_close(|s: &mut State| s.dialog = None)
@@ -1493,9 +2020,61 @@ fn dialog_layer(s: &State, k: &Kit, layer: &mut Vec<El>) {
                                 .child(
                                     Button::new("Turn off")
                                         .variant(ButtonVariant::Danger)
-                                        .on_press(|s: &mut State| confirm_off(s))
+                                        .on_press(move |s: &mut State| confirm_off(s, after))
                                         .build(k)
                                         .key("confirm-off-yes"),
+                                ),
+                        ),
+                )
+                .build(k, layer);
+        }
+        Panel::Keep => {
+            let remaining = s.keep.as_ref().map_or(KEEP_SECONDS, |k| k.remaining);
+            Dialog::new("keep", "Keep these display settings?")
+                .description(format!(
+                    "Reverting in {remaining} second{} unless you keep them.",
+                    if remaining == 1 { "" } else { "s" }
+                ))
+                .fit()
+                .open(true)
+                // Escape restores the previous settings: dismissing means "no, put it back".
+                .click_outside(false)
+                .close_button(false)
+                .on_close(|s: &mut State| {
+                    start_revert(s);
+                })
+                .child(
+                    col()
+                        .px(16.0)
+                        .pb(16.0)
+                        .gap(12.0)
+                        .child(
+                            text("Closing this window during the countdown keeps the new settings, because there is nothing left to ask. Revert now restores the settings from before the apply.")
+                                .wrap()
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                        )
+                        .child(
+                            row()
+                                .justify_end()
+                                .gap(8.0)
+                                .child(
+                                    Button::new("Revert now")
+                                        .variant(ButtonVariant::Danger)
+                                        .control_size(ControlSize::Regular)
+                                        .on_press(|s: &mut State| {
+                                            start_revert(s);
+                                        })
+                                        .build(k)
+                                        .key("keep-revert"),
+                                )
+                                .child(
+                                    Button::new("Keep")
+                                        .variant(ButtonVariant::Submit)
+                                        .control_size(ControlSize::Regular)
+                                        .on_press_tx(|s: &mut State, tx: &mut Tx| keep_pressed(s, tx))
+                                        .build(k)
+                                        .key("keep"),
                                 ),
                         ),
                 )
@@ -1542,6 +2121,8 @@ fn main() {
     rune::set_app_id(APP_ID);
     rune::run(AppSpec::<State> {
         min_size: Some((640.0, 520.0)),
+        // The system's own default faces, not a font this app ships.
+        families: ("sans-serif", "monospace"),
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
@@ -1550,6 +2131,23 @@ fn main() {
             ("fixture-light", |s| {
                 install_fixture(s);
                 s.dark = false;
+            }),
+            ("fixture-pending", |s| {
+                install_fixture(s);
+                stage(s, |draft| {
+                    draft.scale = 1.5;
+                    draft.transform = Transform::R90;
+                });
+                s.status = "Staged".into();
+            }),
+            ("fixture-keep", |s| {
+                install_fixture(s);
+                let snapshot = s.outputs.clone().unwrap_or_default();
+                let batch = vec![("eDP-1".to_string(), vec![Change::Scale(1.5)])];
+                begin_keep(s, &batch, snapshot);
+                if let Some(keep) = s.keep.as_mut() {
+                    keep.remaining = 7;
+                }
             }),
             ("fixture-error", |s| {
                 install_fixture(s);
@@ -1659,12 +2257,23 @@ mod tests {
     /// The wlr-randr sample the parser tests use, as fixture state.
     fn fixture_state() -> State {
         let outputs = parse(SAMPLE).unwrap();
-        let mut s = State::default();
-        s.demo = true;
-        s.outputs = Some(outputs);
-        s.selected = Some("DP-1".into());
+        let mut s = State {
+            demo: true,
+            outputs: Some(outputs),
+            selected: Some("DP-1".into()),
+            ..Default::default()
+        };
         rebuild_inputs(&mut s);
         s
+    }
+
+    /// What is staged for `name`, or nothing when it matches the compositor.
+    fn staged_for(s: &State, name: &str) -> Vec<Change> {
+        s.staged()
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, changes)| changes)
+            .unwrap_or_default()
     }
 
     const SAMPLE: &str = "\
@@ -1749,11 +2358,12 @@ HDMI-A-1 \"Living room TV\"
     }
 
     #[test]
-    fn choosing_a_mode_applies_it_and_custom_only_reveals_the_row() {
+    fn choosing_a_mode_stages_it_and_custom_only_reveals_the_row() {
         let mut s = fixture_state();
         choose_mode(&mut s, "Custom…");
         assert!(s.custom_open);
         assert!(s.busy.is_none(), "Custom… runs nothing");
+        assert!(s.staged().is_empty(), "Custom… stages nothing until Set");
         let mode = s
             .selected_output()
             .unwrap()
@@ -1763,108 +2373,127 @@ HDMI-A-1 \"Living room TV\"
             .find(|m| m.preferred)
             .unwrap();
         choose_mode(&mut s, &mode.label());
-        assert_eq!(
-            s.busy,
-            Some(("DP-1".into(), Change::Mode(mode))),
-            "choosing a listed mode starts a wlr-randr run"
+        assert!(
+            s.busy.is_none(),
+            "nothing reaches the compositor before Apply"
         );
-        // A label nothing matches runs nothing.
-        s.busy = None;
+        assert_eq!(
+            staged_for(&s, "DP-1"),
+            vec![Change::Mode(mode)],
+            "choosing a listed mode stages it"
+        );
+        // A label nothing matches stages nothing.
+        s.pending.clear();
         choose_mode(&mut s, "4096 × 2160 @ 120.000 Hz");
-        assert!(s.busy.is_none());
+        assert!(s.staged().is_empty());
     }
 
     #[test]
-    fn every_choose_handler_builds_the_change_it_should() {
+    fn every_choose_handler_stages_the_change_it_should() {
         let mut s = fixture_state();
         choose_transform(&mut s, "Flipped + 90°");
         assert_eq!(
-            s.busy,
-            Some(("DP-1".into(), Change::Transform(Transform::Flipped90)))
+            staged_for(&s, "DP-1"),
+            vec![Change::Transform(Transform::Flipped90)]
         );
-        s.busy = None;
+        s.pending.clear();
         choose_scale(&mut s, "1.25");
-        assert_eq!(s.busy, Some(("DP-1".into(), Change::Scale(1.25))));
-        s.busy = None;
+        assert_eq!(staged_for(&s, "DP-1"), vec![Change::Scale(1.25)]);
+        s.pending.clear();
         adaptive_sync_toggled(&mut s);
-        assert_eq!(s.busy, Some(("DP-1".into(), Change::AdaptiveSync(false))));
-        s.busy = None;
+        assert_eq!(staged_for(&s, "DP-1"), vec![Change::AdaptiveSync(false)]);
+        s.pending.clear();
         preferred_pressed(&mut s);
-        assert_eq!(s.busy, Some(("DP-1".into(), Change::Preferred)));
+        let preferred = s
+            .selected_output()
+            .unwrap()
+            .modes
+            .iter()
+            .copied()
+            .find(|m| m.preferred)
+            .unwrap();
+        assert_eq!(staged_for(&s, "DP-1"), vec![Change::Mode(preferred)]);
+        assert!(s.busy.is_none(), "staging never starts a run");
     }
 
     #[test]
-    fn non_finite_scales_and_refresh_rates_never_apply() {
+    fn non_finite_scales_and_refresh_rates_never_stage() {
         let mut s = fixture_state();
         for value in ["NaN", "inf", "-1", "0", "not a scale"] {
             choose_scale(&mut s, value);
-            assert!(s.busy.is_none());
+            assert!(s.staged().is_empty(), "{value} staged something");
         }
         for value in ["1920x1080@NaN", "1920x1080@inf", "1920x1080@-60"] {
             s.custom = TextEdit::new(value);
             custom_pressed(&mut s);
-            assert!(s.busy.is_none());
+            assert!(s.staged().is_empty(), "{value} staged something");
         }
     }
 
     #[test]
-    fn position_and_custom_mode_inputs_validate_before_applying() {
+    fn position_and_custom_mode_inputs_validate_before_staging() {
         let mut s = fixture_state();
         s.pos_x = TextEdit::new("1280");
         s.pos_y = TextEdit::new("-256");
         position_pressed(&mut s);
         assert_eq!(
-            s.busy,
-            Some(("DP-1".into(), Change::Position { x: 1280, y: -256 }))
+            staged_for(&s, "DP-1"),
+            vec![Change::Position { x: 1280, y: -256 }]
         );
-        s.busy = None;
+        s.pending.clear();
         s.pos_x = TextEdit::new("left");
         position_pressed(&mut s);
-        assert!(s.busy.is_none());
+        assert!(s.staged().is_empty());
         assert_eq!(s.status, "Invalid position");
         s.custom = TextEdit::new("2048x1152@75");
         custom_pressed(&mut s);
         assert_eq!(
-            s.busy,
-            Some((
-                "DP-1".into(),
-                Change::CustomMode {
-                    width: 2048,
-                    height: 1152,
-                    refresh: Some(75.0)
-                }
-            ))
+            staged_for(&s, "DP-1"),
+            vec![Change::CustomMode {
+                width: 2048,
+                height: 1152,
+                refresh: Some(75.0)
+            }]
         );
-        s.busy = None;
+        s.pending.clear();
         s.custom = TextEdit::new("2048x");
         custom_pressed(&mut s);
-        assert!(s.busy.is_none());
+        assert!(s.staged().is_empty());
         assert!(s.status.contains("Invalid custom mode"));
     }
 
     #[test]
-    fn turning_off_the_last_display_needs_confirmation() {
+    fn turning_off_the_last_display_is_asked_for_at_apply_time() {
         let mut s = fixture_state();
-        // Two displays are on: off applies at once.
+        // Two displays are on: staging off is silent.
         toggle_enabled(&mut s);
-        assert_eq!(s.busy, Some(("DP-1".into(), Change::Off)));
-        assert!(s.dialog.is_none());
-        s.busy = None;
-        // With one display left, the switch asks first.
+        assert_eq!(staged_for(&s, "DP-1"), vec![Change::Off]);
+        assert!(s.dialog.is_none(), "staging never asks");
+        assert!(s.busy.is_none());
+        // With one display left, staging still does not ask — Apply does.
         let mut outputs = s.outputs.clone().unwrap();
         outputs[0].enabled = false;
         outputs[0].position = None;
         install(&mut s, outputs, true);
+        s.pending.clear();
         toggle_enabled(&mut s);
-        assert!(matches!(&s.dialog, Some(Panel::ConfirmOff(name)) if name == "DP-1"));
-        assert!(s.busy.is_none());
-        // Confirming is the actual wlr-randr run.
-        confirm_off(&mut s);
-        assert_eq!(s.busy, Some(("DP-1".into(), Change::Off)));
+        assert!(s.dialog.is_none(), "the switch only stages");
+        apply_pressed(&mut s);
+        assert!(
+            matches!(&s.dialog, Some(Panel::ConfirmOff { names, after }) if names == "DP-1" && *after == AfterApply::Stay)
+        );
+        assert!(s.busy.is_none(), "nothing runs until the confirmation");
+        // Confirming runs the batch that asked for it; the demo scene takes it as applied.
+        confirm_off(&mut s, AfterApply::Stay);
+        assert!(s.pending.is_empty(), "the staged edits were handed over");
+        assert!(
+            matches!(s.dialog, Some(Panel::Keep)),
+            "and the countdown starts"
+        );
     }
 
     #[test]
-    fn a_drag_selects_moves_snaps_and_applies_on_release() {
+    fn a_drag_stages_the_new_position_until_apply_runs_it() {
         let mut rt = runtime(fixture_state());
         rt.frame(0.0);
         rt.frame(0.1);
@@ -1872,14 +2501,25 @@ HDMI-A-1 \"Living room TV\"
         rt.pointer_down(x, y);
         rt.frame(0.01);
         assert_eq!(rt.state.selected.as_deref(), Some("eDP-1"));
-        let scale = map_layout(rt.state.outputs.as_ref().unwrap(), rt.state.map_size).scale;
+        let scale = map_layout(&rt.state.effective_outputs(), rt.state.map_size).scale;
         let dx = (300.0 * scale) as f32;
         rt.pointer_move(x + dx, y);
         rt.frame(0.01);
         assert!(rt.state.drag.as_ref().unwrap().moved);
         rt.pointer_up(x + dx, y);
         rt.frame(0.01);
-        assert!(matches!(rt.state.busy, Some((_, Change::Position { .. }))));
+        assert!(
+            rt.state.busy.is_none(),
+            "a drag stages the move; it does not apply it"
+        );
+        assert!(matches!(
+            staged_for(&rt.state, "eDP-1").as_slice(),
+            [Change::Position { .. }]
+        ));
+        // Apply is what hands the staged move over.
+        apply_pressed(&mut rt.state);
+        assert!(matches!(rt.state.dialog, Some(Panel::Keep)));
+        assert!(staged_for(&rt.state, "eDP-1").is_empty());
     }
 
     #[test]
@@ -1895,7 +2535,13 @@ HDMI-A-1 \"Living room TV\"
             "the docked display is on the map"
         );
         assert!(rt.find("output-HDMI-A-1").is_none(), "the off TV is not");
-        assert!(rt.find("chip-HDMI-A-1").is_some(), "the off TV is a chip");
+        assert!(
+            rt.find("display-select-trigger").is_some(),
+            "one dropdown lists every connected display"
+        );
+        assert!(rt.find("chip-HDMI-A-1").is_none(), "and no chip does");
+        assert!(rt.find("footer").is_some(), "the bottom bar is there");
+        assert!(rt.find("ok").is_some() && rt.find("apply").is_some());
         assert!(rt.find("row-enabled").is_some());
         assert!(rt.find("row-mode").is_some());
         assert!(rt.find("row-transform").is_some());
@@ -1912,8 +2558,118 @@ HDMI-A-1 \"Living room TV\"
         // The disabled display selected: its position row is disabled.
         rt.update(|s: &mut State, _| select_output(s, "HDMI-A-1"));
         rt.frame(1.0 / 60.0);
-        assert!(rt.find("chip-HDMI-A-1").is_some());
+        assert!(rt.find("display-select-trigger").is_some());
         assert!(rt.find("row-position").is_some());
+    }
+
+    #[test]
+    fn staged_edits_tint_the_map_and_gate_the_footer() {
+        let mut rt = runtime(fixture_state());
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(FOOTNOTE)),
+            "the footer carries the footnote while nothing is staged"
+        );
+        assert!(rt.find("revert").is_some(), "the header offers Revert");
+        rt.update(|s: &mut State, _| choose_scale(s, "1.5"));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.dirty());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.starts_with("Staged:"))),
+            "the footer names what is staged"
+        );
+        assert!(
+            rt.state.has_pending("DP-1"),
+            "the map's card for a staged display is marked"
+        );
+        // Revert throws the drafts away and nothing reaches the compositor.
+        rt.update(|s: &mut State, _| discard_pressed(s));
+        assert!(!rt.state.dirty());
+        assert!(rt.state.busy.is_none());
+    }
+
+    #[test]
+    fn apply_opens_the_keep_countdown_and_the_deadline_restores_the_snapshot() {
+        let mut rt = runtime(fixture_state());
+        rt.update(|s: &mut State, _| choose_scale(s, "1.5"));
+        assert!(rt.state.dirty(), "the drafts are staged, nothing applied");
+        assert!(rt.state.keep.is_none());
+        rt.update(|s: &mut State, _| apply_pressed(s));
+        assert!(matches!(rt.state.dialog, Some(Panel::Keep)));
+        assert!(rt.state.keep.is_some());
+        assert!(staged_for(&rt.state, "DP-1").is_empty(), "applied");
+        // The first tick arms the deadline from the remaining count.
+        rt.update(|s: &mut State, tx| {
+            poll(s, 200.0, tx);
+        });
+        let deadline = rt.state.keep.as_ref().unwrap().deadline.unwrap();
+        assert!((deadline - (200.0 + KEEP_SECONDS as f64)).abs() < 1e-9);
+        assert_eq!(rt.state.keep.as_ref().unwrap().remaining, KEEP_SECONDS);
+        // One second later the counter comes down, and at the deadline it reverts.
+        rt.update(|s: &mut State, tx| {
+            poll(s, 201.0, tx);
+        });
+        assert_eq!(rt.state.keep.as_ref().unwrap().remaining, KEEP_SECONDS - 1);
+        rt.update(|s: &mut State, tx| {
+            poll(s, deadline + 0.5, tx);
+        });
+        assert!(rt.state.keep.is_none(), "the countdown ran out");
+        assert!(rt.state.dialog.is_none(), "the dialog is gone with it");
+        assert!(
+            rt.state.status.contains("Reverted"),
+            "the snapshot came back: {}",
+            rt.state.status
+        );
+    }
+
+    #[test]
+    fn keeping_the_configuration_keeps_it_and_leaves_apply_open() {
+        let mut rt = runtime(fixture_state());
+        rt.update(|s: &mut State, _| choose_scale(s, "1.5"));
+        rt.update(|s: &mut State, _| apply_pressed(s));
+        assert!(matches!(rt.state.dialog, Some(Panel::Keep)));
+        assert_eq!(
+            rt.state.after_apply,
+            Some(AfterApply::Stay),
+            "Apply asked to stay open"
+        );
+        rt.update(|s: &mut State, tx| keep_pressed(s, tx));
+        assert!(rt.state.keep.is_none());
+        assert!(rt.state.dialog.is_none());
+        assert_eq!(rt.state.status, "Kept");
+        assert_eq!(rt.state.after_apply, None, "so nothing is left to close");
+    }
+
+    #[test]
+    fn footer_actions_gate_on_dirty_and_busy_state() {
+        let mut rt = runtime(fixture_state());
+        // Clean: Apply runs nothing.
+        rt.update(|s: &mut State, _| apply_pressed(s));
+        assert!(rt.state.busy.is_none() && rt.state.dialog.is_none());
+        rt.update(|s: &mut State, tx| cancel_pressed(s, tx));
+        assert!(rt.state.busy.is_none(), "a clean Cancel never applies");
+        // Dirty: Apply runs the batch and the countdown holds every control.
+        rt.update(|s: &mut State, _| choose_scale(s, "1.5"));
+        rt.update(|s: &mut State, _| apply_pressed(s));
+        assert!(matches!(rt.state.dialog, Some(Panel::Keep)));
+        assert!(!rt.state.available(), "the countdown holds the controls");
+        rt.update(|s: &mut State, _| apply_pressed(s));
+        assert!(
+            matches!(rt.state.dialog, Some(Panel::Keep)),
+            "Apply does nothing while the countdown runs"
+        );
+        // Keeping, then discarding, returns to the clean state.
+        rt.update(|s: &mut State, tx| keep_pressed(s, tx));
+        rt.update(|s: &mut State, _| choose_scale(s, "1.75"));
+        assert!(rt.state.dirty());
+        rt.update(|s: &mut State, _| discard_pressed(s));
+        assert!(!rt.state.dirty());
+        rt.update(|s: &mut State, _| apply_pressed(s));
+        assert!(rt.state.busy.is_none() && rt.state.dialog.is_none());
     }
 
     #[test]
@@ -1930,7 +2686,7 @@ HDMI-A-1 \"Living room TV\"
         let mut rt = runtime(s);
         rt.frame(0.0);
         assert!(rt.find("row-custom").is_some());
-        // Every display off: the map says so and the chips list them all.
+        // Every display off: the map says so, and the one dropdown still lists them all.
         let mut s = fixture_state();
         let mut outputs = s.outputs.clone().unwrap();
         for o in &mut outputs {
@@ -1940,9 +2696,27 @@ HDMI-A-1 \"Living room TV\"
         install(&mut s, outputs, true);
         let mut rt = runtime(s);
         rt.frame(0.0);
-        assert!(rt.find("chip-eDP-1").is_some());
-        assert!(rt.find("chip-DP-1").is_some());
-        assert!(rt.find("chip-HDMI-A-1").is_some());
+        assert!(rt.find("display-select-trigger").is_some());
+        assert!(rt.find("chip-eDP-1").is_none());
+        assert!(rt.find("chip-DP-1").is_none());
+        assert!(rt.find("chip-HDMI-A-1").is_none());
+        let labels: Vec<String> = rt
+            .state
+            .outputs
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(picker_label)
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "eDP-1 — Built-in display (off)",
+                "DP-1 — Dell D24 (off)",
+                "HDMI-A-1 — Living room TV (off)"
+            ],
+            "one entry per connected display, whatever state it is in"
+        );
     }
 
     #[test]
@@ -1972,7 +2746,7 @@ HDMI-A-1 \"Living room TV\"
         assert_eq!(rt.state.attempt, 1, "a silent reload started");
         // While busy, the due check defers instead of stacking reloads.
         rt.update(|s: &mut State, tx| {
-            s.busy = Some(("eDP-1".into(), Change::On));
+            s.busy = Some(vec![("eDP-1".into(), vec![Change::On])]);
             s.watch_due = Some(200.0);
             poll(s, 300.0, tx);
             assert!(s.reload_pending, "the reload waits for the busy change");
@@ -1982,6 +2756,25 @@ HDMI-A-1 \"Living room TV\"
             poll(s, 301.0, tx);
         });
         assert_eq!(rt.state.attempt, 2, "the deferred reload ran once free");
+        // Staged edits defer it too: a re-read would re-seed the fields from the compositor
+        // and the drafts would be lost from view.
+        rt.update(|s: &mut State, tx| {
+            choose_scale(s, "1.5");
+            s.watch_due = Some(400.0);
+            poll(s, 500.0, tx);
+            assert!(
+                s.reload_pending && s.dirty(),
+                "the reload waits for the drafts"
+            );
+        });
+        rt.update(|s: &mut State, tx| {
+            s.pending.clear();
+            poll(s, 501.0, tx);
+        });
+        assert_eq!(
+            rt.state.attempt, 3,
+            "the deferred reload ran once the drafts were gone"
+        );
         // A demo scene never reloads.
         let mut rt = runtime(fixture_state());
         rt.update(|s: &mut State, tx| {
@@ -1996,8 +2789,10 @@ HDMI-A-1 \"Living room TV\"
         let mut s = fixture_state();
         s.demo = false;
         s.attempt = 7;
-        s.busy = Some(("DP-1".into(), Change::Scale(1.25)));
+        s.busy = Some(vec![("DP-1".into(), vec![Change::Scale(1.25)])]);
         s.pos_x = TextEdit::new("999");
+        let batch = vec![("DP-1".to_string(), vec![Change::Scale(1.25)])];
+        let snapshot = s.outputs.clone().unwrap();
         let fresh = parse(SAMPLE).unwrap();
         let mut rt = runtime(s);
         rt.update(|s: &mut State, tx| {
@@ -2006,24 +2801,25 @@ HDMI-A-1 \"Living room TV\"
                 s,
                 UiEvent::Applied {
                     attempt: 6,
-                    output: "DP-1".into(),
-                    change: Change::Scale(1.25),
+                    batch: batch.clone(),
                     result: Ok(()),
                     fresh: Ok(fresh.clone()),
+                    snapshot: snapshot.clone(),
                 },
                 tx,
             );
         });
         assert!(rt.state.busy.is_some(), "a stale event changes nothing");
+        assert!(rt.state.keep.is_none(), "and starts no countdown");
         rt.update(|s: &mut State, tx| {
             apply_event(
                 s,
                 UiEvent::Applied {
                     attempt: 7,
-                    output: "DP-1".into(),
-                    change: Change::Scale(1.25),
+                    batch: batch.clone(),
                     result: Ok(()),
                     fresh: Ok(fresh.clone()),
+                    snapshot: snapshot.clone(),
                 },
                 tx,
             );
@@ -2033,40 +2829,45 @@ HDMI-A-1 \"Living room TV\"
             rt.state.pos_x.text, "1280",
             "the position fields refresh from the read-back"
         );
-        assert_eq!(rt.state.status, "DP-1: scale 1.25");
-        // A failed run keeps the fresh state and reports through the dialog.
+        assert_eq!(rt.state.status, "Applied: DP-1: scale 1.25");
+        assert!(rt.state.keep.is_some(), "the countdown starts");
+        assert!(matches!(rt.state.dialog, Some(Panel::Keep)));
+        assert!(rt.state.pending.is_empty(), "applied drafts are dropped");
+        // A failed run keeps the drafts and reports through the dialog.
+        let mode = Mode {
+            width: 4096,
+            height: 2160,
+            refresh: Some(120.0),
+            preferred: false,
+            current: false,
+        };
         rt.update(|s: &mut State, tx| {
+            s.keep = None;
+            s.dialog = None;
             s.attempt = 8;
-            s.busy = Some((
-                "DP-1".into(),
-                Change::Mode(Mode {
-                    width: 4096,
-                    height: 2160,
-                    refresh: Some(120.0),
-                    preferred: false,
-                    current: false,
-                }),
-            ));
+            s.busy = Some(vec![("DP-1".into(), vec![Change::Mode(mode)])]);
+            let mut draft = Draft::of(s.output("DP-1").unwrap());
+            draft.scale = 1.5;
+            s.pending.insert("DP-1".into(), draft);
             apply_event(
                 s,
                 UiEvent::Applied {
                     attempt: 8,
-                    output: "DP-1".into(),
-                    change: Change::Mode(Mode {
-                        width: 4096,
-                        height: 2160,
-                        refresh: Some(120.0),
-                        preferred: false,
-                        current: false,
-                    }),
+                    batch: vec![("DP-1".to_string(), vec![Change::Mode(mode)])],
                     result: Err("unknown mode: 4096x2160@120Hz".into()),
                     fresh: Ok(fresh),
+                    snapshot,
                 },
                 tx,
             );
         });
         assert!(matches!(rt.state.dialog, Some(Panel::Error(_))));
         assert_eq!(rt.state.status, "Failed");
+        assert!(rt.state.keep.is_none(), "no countdown for a failed run");
+        assert!(
+            rt.state.dirty(),
+            "the rejected change is still staged for another try"
+        );
     }
 
     #[test]

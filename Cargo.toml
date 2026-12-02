@@ -17,22 +17,29 @@ name = "ssrr"
 path = "src/main.rs"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "eb5ae6c9f77b1a0051d8e1e5ee936ebea086bb90", default-features = false, features = [
+# No `embedded-fonts`: Rune's bundled Inter is only reachable from a full git checkout, which
+# Nix's vendored sources do not give (rune-text includes `rune/assets/*.ttf` across crates).
+# Text comes from the system's own fonts instead, via fontconfig.
+rune = { git = "https://github.com/anomalyco/rune", rev = "34f4a980b090f56fb9e5b575512651c783990210", default-features = false, features = [
     "accessibility",
     "dbus",
-    "embedded-fonts",
     "metal-backend",
     "ogg-audio",
     "svg",
     "tooling",
 ] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "eb5ae6c9f77b1a0051d8e1e5ee936ebea086bb90" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "34f4a980b090f56fb9e5b575512651c783990210" }
 zbus = { version = "4", default-features = false, features = ["tokio"] }
 
 # Rune's dev revision patches published crates (see Rune's README, "Depending on Rune").
+# Kept in Rune's own Cargo.toml order; Rune's scripts/check_rune_pins.py verifies the pins match.
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "eb5ae6c9f77b1a0051d8e1e5ee936ebea086bb90" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "eb5ae6c9f77b1a0051d8e1e5ee936ebea086bb90" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "eb5ae6c9f77b1a0051d8e1e5ee936ebea086bb90" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "eb5ae6c9f77b1a0051d8e1e5ee936ebea086bb90" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "eb5ae6c9f77b1a0051d8e1e5ee936ebea086bb90" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "34f4a980b090f56fb9e5b575512651c783990210" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "34f4a980b090f56fb9e5b575512651c783990210" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "34f4a980b090f56fb9e5b575512651c783990210" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "34f4a980b090f56fb9e5b575512651c783990210" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "34f4a980b090f56fb9e5b575512651c783990210" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "34f4a980b090f56fb9e5b575512651c783990210" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "34f4a980b090f56fb9e5b575512651c783990210" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "34f4a980b090f56fb9e5b575512651c783990210" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "34f4a980b090f56fb9e5b575512651c783990210" }
